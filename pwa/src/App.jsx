@@ -446,7 +446,16 @@ function MovementSheet({tipo,userId,cards=[],onSave,onClose,editing=null}){
   const showPreview=!esMXN&&montoNum>0&&tcNum>0;
   const creditCards=cards.filter(c=>c.tipo==='credito');
   const debitCards=cards.filter(c=>c.tipo==='debito');
-  const availCards=form.metodo==='tarjeta'?[...creditCards,...debitCards]:[];
+  // Se ocultan tarjetas canceladas para fechas posteriores a su cancelación
+  // ("solo afecta al futuro"), pero se conservan si el movimiento es de una
+  // fecha anterior/igual a la cancelación, o si ya es la tarjeta seleccionada
+  // (para no romper la edición de un movimiento existente).
+  const isCardUsableForDate=(c)=>{
+    if(!c.cancelada_en)return true;
+    if(c.nombre===form.fuente)return true;
+    return Boolean(form.fecha)&&form.fecha<=c.cancelada_en;
+  };
+  const availCards=form.metodo==='tarjeta'?[...creditCards,...debitCards].filter(isCardUsableForDate):[];
   const selectedCardMeta=cards.find(c=>c.nombre===form.fuente);
   const canBeTransferencia=tipo==='gasto'&&form.metodo==='tarjeta'&&selectedCardMeta?.tipo==='debito';
   const typeLabel={gasto:'Gasto',ingreso:'Ingreso',pendiente:'Pendiente',transferencia:'Transferencia'};
@@ -538,7 +547,7 @@ function MovementSheet({tipo,userId,cards=[],onSave,onClose,editing=null}){
           <span style={{fontSize:11.5,fontWeight:600,color:'var(--muted)',display:'block',marginBottom:6}}>Tarjeta</span>
           <select className="pwa-input" value={form.fuente} onChange={e=>setForm(f=>({...f,fuente:e.target.value}))}>
             <option value="">Sin especificar</option>
-            {availCards.map(c=><option key={c.id||c.nombre} value={c.nombre}>{c.nombre} ({c.tipo})</option>)}
+            {availCards.map(c=><option key={c.id||c.nombre} value={c.nombre}>{c.nombre}{c.institucion?` · ${c.institucion}`:''} ({c.tipo}){c.cancelada_en?' — cancelada':''}</option>)}
           </select>
         </div>}
         {canBeTransferencia&&<div style={{display:'flex',flexDirection:'column',gap:10}}>
@@ -642,6 +651,7 @@ function CobrosTab({userId,onRefresh,period}){
 // ── Tab: Gastos fijos ──────────────────────────────────────────────────────────
 function FijosTab({userId}){
   const [recurrentes,setRecurrentes]=useState([]),[loading,setLoading]=useState(true);
+  const {toast:undoToast,pushUndo,handleUndo,handleDismiss}=useUndo();
   const load=useCallback(async()=>{
     setLoading(true);
     const {data}=await supabase.from('recurrentes')
@@ -665,16 +675,37 @@ function FijosTab({userId}){
     await supabase.from('recurrentes').update({activo:r.activo?0:1,synced_at:new Date().toISOString()}).eq('id',r.id);
     load();
   }
+  function eliminar(r){
+    setRecurrentes(prev=>prev.filter(x=>x.id!==r.id));
+    pushUndo(`"${r.categoria}" eliminado`,
+      async()=>{await supabase.from('recurrentes').update({deleted_at:new Date().toISOString(),synced_at:new Date().toISOString()}).eq('id',r.id);load();},
+      ()=>{load();}
+    );
+  }
   if(loading)return <div className="pwa-tab-content"><div className="pwa-spinner"/></div>;
-  const activos=recurrentes.filter(r=>r.activo);
-  const pausados=recurrentes.filter(r=>!r.activo);
+  // Mismo criterio que usa el escritorio: un recurrente "retirado" (su
+  // fecha_fin ya pasó, p. ej. tras usar "Cambiar método" en la app de
+  // escritorio) o que todavía no empieza (fecha_inicio futura) no es un
+  // gasto fijo "activo" ni "pausado" de verdad — es un artefacto interno
+  // que ya cumplió su función y no debe listarse como si el usuario lo
+  // hubiera pausado a propósito. Sin este filtro, el mismo gasto podía
+  // aparecer duplicado (una vez con la tarjeta vieja, otra con la nueva).
+  const hoy=new Date().toISOString().slice(0,7);
+  const esVigente=(r)=>{
+    if(r.fecha_fin && hoy>=r.fecha_fin) return false;
+    if(r.fecha_inicio && r.fecha_inicio!=='2000-01-01' && r.fecha_inicio.slice(0,7)>hoy) return false;
+    return true;
+  };
+  const visibles=recurrentes.filter(esVigente);
+  const activos=visibles.filter(r=>r.activo);
+  const pausados=visibles.filter(r=>!r.activo);
   const Card=({r})=><div className="pwa-card">
     <div style={{display:'flex',justifyContent:'space-between',alignItems:'center'}}>
       <div>
         <div style={{fontWeight:700,fontSize:14}}>{r.categoria||'Sin nombre'}</div>
         <div style={{fontSize:11,color:'var(--muted)',marginTop:2}}>Día {r.dia} · {r.metodo||'efectivo'}</div>
       </div>
-      <div style={{display:'flex',alignItems:'center',gap:10}}>
+      <div style={{display:'flex',alignItems:'center',gap:8}}>
         <div style={{fontSize:15,fontWeight:700,color:r.activo?'var(--red)':'var(--muted)'}}>{MXN(r.monto)}</div>
         <button onClick={()=>toggle(r)} style={{padding:'4px 10px',borderRadius:8,fontSize:11,fontWeight:600,cursor:'pointer',border:'1px solid',
           background:r.activo?'rgba(74,222,128,0.12)':'rgba(255,255,255,0.04)',
@@ -682,6 +713,9 @@ function FijosTab({userId}){
           color:r.activo?'var(--green)':'var(--muted)'}}>
           {r.activo?'Activo':'Pausado'}
         </button>
+        {!r.activo&&<button onClick={()=>eliminar(r)} title="Eliminar definitivamente (no borra los gastos ya registrados)" style={{padding:'4px 10px',borderRadius:8,fontSize:11,fontWeight:600,cursor:'pointer',border:'1px solid rgba(251,113,133,0.3)',background:'rgba(251,113,133,0.1)',color:'var(--red)'}}>
+          Eliminar
+        </button>}
       </div>
     </div>
   </div>;
@@ -690,8 +724,10 @@ function FijosTab({userId}){
     {activos.length===0&&<div className="pwa-empty">Sin gastos fijos activos.</div>}
     {activos.map(r=><Card key={r.id} r={r}/>)}
     {pausados.length>0&&<><div className="pwa-section-title" style={{marginTop:16}}>Pausados</div>
-      {pausados.map(r=><div key={r.id} style={{opacity:0.55}}><Card r={r}/></div>)}
+      <p style={{fontSize:11,color:'var(--muted)',margin:'0 0 8px'}}>Un gasto pausado deja de repetirse, pero no borra lo ya registrado. Usa "Eliminar" para quitarlo de esta lista.</p>
+      {pausados.map(r=><div key={r.id} style={{opacity:0.75}}><Card r={r}/></div>)}
     </>}
+    <UndoToast toast={undoToast} onUndo={handleUndo} onDismiss={handleDismiss}/>
   </div>;
 }
 
