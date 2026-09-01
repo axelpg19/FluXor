@@ -1,6 +1,6 @@
 {
   "name": "fluxor-pwa",
-  "version": "2.6.52",
+  "version": "2.6.53",
   "type": "module",
   "scripts": {
     "dev": "vite",
