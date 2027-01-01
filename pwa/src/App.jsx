@@ -6,8 +6,9 @@ function isFounder(profile) { return profile?.is_founder === true; }
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 const MXN = n => Number(n||0).toLocaleString('es-MX',{style:'currency',currency:'MXN'});
-const todayISO  = () => new Date().toISOString().slice(0,10);
-const thisMonth = () => new Date().toISOString().slice(0,7);
+// Fecha local (toISOString usa UTC y de noche ya devuelve el día siguiente)
+const todayISO  = () => { const d=new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; };
+const thisMonth = () => todayISO().slice(0,7);
 
 const TYPE_META = {
   gasto:         { label:'Gasto',         color:'var(--red)',    cls:'gasto',         icon:'↓' },
@@ -649,7 +650,7 @@ function CobrosTab({userId,onRefresh,period}){
 }
 
 // ── Tab: Gastos fijos ──────────────────────────────────────────────────────────
-function FijosTab({userId}){
+function FijosTab({userId,cutoffDay}){
   const [recurrentes,setRecurrentes]=useState([]),[loading,setLoading]=useState(true);
   const {toast:undoToast,pushUndo,handleUndo,handleDismiss}=useUndo();
   const load=useCallback(async()=>{
@@ -662,14 +663,29 @@ function FijosTab({userId}){
     const vivos=(data||[]).filter(r=>!r.deleted_at);
     // Deduplicar: preferir los que tienen sync_id y categoria definida
     const seenSyncId=new Set(), seenContent=new Set();
-    const deduped=vivos.filter(r=>{
+    // Primero se descartan versiones que ya no (o aún no) aplican, y se deduplica
+    // después: si no, una versión retirada podía ocultar a la vigente.
+    const hoy=thisMonth();
+    const esVigente=(r)=>{
+      if(r.fecha_fin && hoy>=r.fecha_fin) return false;
+      if(r.fecha_inicio && r.fecha_inicio!=='2000-01-01'){
+        // Mes financiero en que empieza (según el día de corte, igual que el escritorio)
+        const [y,m,d]=r.fecha_inicio.split('-').map(Number), c=Number(cutoffDay||1);
+        const ini=new Date(y,m-1+(c>1&&d>=Math.min(c,new Date(y,m,0).getDate())?1:0),1);
+        if(`${ini.getFullYear()}-${String(ini.getMonth()+1).padStart(2,'0')}`>hoy) return false;
+      }
+      return true;
+    };
+    const deduped=vivos.filter(esVigente)
+      .sort((a,b)=>String(b.fecha_inicio||'').localeCompare(String(a.fecha_inicio||'')))
+      .filter(r=>{
       if(r.sync_id){if(seenSyncId.has(r.sync_id))return false;seenSyncId.add(r.sync_id);}
       if(!r.categoria)return false; // omitir sin nombre
-      const key=`${r.categoria}|${r.monto}|${r.dia}|${r.activo}|${r.metodo}`;
+      const key=`${r.categoria.trim().toLowerCase()}|${r.metodo}|${(r.fuente||'').toLowerCase()}`;
       if(seenContent.has(key))return false; seenContent.add(key); return true;
-    });
+    }).sort((a,b)=>a.categoria.localeCompare(b.categoria,'es'));
     setRecurrentes(deduped);setLoading(false);
-  },[userId]);
+  },[userId,cutoffDay]);
   useEffect(()=>{load();},[load]);
   async function toggle(r){
     await supabase.from('recurrentes').update({activo:r.activo?0:1,synced_at:new Date().toISOString()}).eq('id',r.id);
@@ -683,20 +699,7 @@ function FijosTab({userId}){
     );
   }
   if(loading)return <div className="pwa-tab-content"><div className="pwa-spinner"/></div>;
-  // Mismo criterio que usa el escritorio: un recurrente "retirado" (su
-  // fecha_fin ya pasó, p. ej. tras usar "Cambiar método" en la app de
-  // escritorio) o que todavía no empieza (fecha_inicio futura) no es un
-  // gasto fijo "activo" ni "pausado" de verdad — es un artefacto interno
-  // que ya cumplió su función y no debe listarse como si el usuario lo
-  // hubiera pausado a propósito. Sin este filtro, el mismo gasto podía
-  // aparecer duplicado (una vez con la tarjeta vieja, otra con la nueva).
-  const hoy=new Date().toISOString().slice(0,7);
-  const esVigente=(r)=>{
-    if(r.fecha_fin && hoy>=r.fecha_fin) return false;
-    if(r.fecha_inicio && r.fecha_inicio!=='2000-01-01' && r.fecha_inicio.slice(0,7)>hoy) return false;
-    return true;
-  };
-  const visibles=recurrentes.filter(esVigente);
+  const visibles=recurrentes;
   const activos=visibles.filter(r=>r.activo);
   const pausados=visibles.filter(r=>!r.activo);
   const Card=({r})=><div className="pwa-card">
@@ -1129,7 +1132,7 @@ export default function App(){
       </>}
       {activeTab==='movs'&&<MovimientosTab movements={movements} onDelete={handleDelete} onEdit={m=>{setEditingMov(m);setActiveSheet(m.tipo);}} swipedId={swipedId} setSwipedId={setSwipedId}/>}
       {activeTab==='cobros'&&<CobrosTab userId={session.user.id} onRefresh={refresh} period={period}/>}
-      {activeTab==='fijos'&&<FijosTab userId={session.user.id}/>}
+      {activeTab==='fijos'&&<FijosTab userId={session.user.id} cutoffDay={cutoffDay}/>}
       {activeTab==='presup'&&<PresupuestosTab userId={session.user.id} selectedMonth={selectedMonth} movements={movements}/>}
       {activeTab==='metas'&&<MetasTab userId={session.user.id}/>}
     </div>
